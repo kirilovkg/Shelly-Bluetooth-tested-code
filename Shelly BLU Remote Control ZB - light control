@@ -1,0 +1,136 @@
+// --- КОНФИГУРАЦИЯ ---
+let REMOTE_MAC = "f8:44:77:0a:32:ee";
+
+let TARGET_IPS = [
+  "127.0.0.1",
+  "192.168.0.128",
+  "192.168.0.129",
+  "192.168.0.130"
+];
+
+let COLORS = [
+  [255, 0, 0, 0],
+  [0, 255, 0, 0],
+  [0, 0, 255, 0],
+  [255, 255, 0, 0],
+  [255, 0, 255, 0],
+  [0, 255, 255, 0]
+];
+let currentColorIndex = 0;
+let currentBrightness = 100;
+
+let lastBtn1Time = 0;
+let lastBtn2Time = 0;
+let lastScrollTime = 0;
+let isOn = true;
+
+let httpQueue = [];
+let queueIndex = 0;
+let isQueueRunning = false;
+
+function processNextTask() {
+  if (queueIndex >= httpQueue.length) {
+    httpQueue = [];
+    queueIndex = 0;
+    isQueueRunning = false;
+    return;
+  }
+  let task = httpQueue[queueIndex];
+  queueIndex = queueIndex + 1;
+  Shelly.call("HTTP.GET", { url: task.url, timeout: 1 }, function() {
+    Timer.set(40, false, processNextTask);
+  });
+}
+
+function sendCommandToAll(path) {
+  if (httpQueue.length === 0) queueIndex = 0;
+  let startIdx = httpQueue.length;
+  for (let i = 0; i < TARGET_IPS.length; i++) {
+    httpQueue[startIdx + i] = { url: "http://" + TARGET_IPS[i] + "/rpc/" + path };
+  }
+  if (!isQueueRunning) {
+    isQueueRunning = true;
+    processNextTask();
+  }
+}
+
+function bleEventHandler(event, result) {
+  if (event !== BLE.Scanner.SCAN_RESULT) return;
+  let addr = (result.addr || "").toLowerCase();
+  if (addr !== REMOTE_MAC) return;
+  if (!result.service_data || !result.service_data.fcd2) return;
+
+  let data = result.service_data.fcd2;
+  let now = Date.now();
+
+  // LEN=11: Бутон 1 и Бутон 2
+  if (data.length === 11 && data.charCodeAt(5) === 0x3a) {
+    let b6 = data.charCodeAt(6);
+    let b8 = data.charCodeAt(8);
+
+    // БУТОН 1: b6=1, b8=0 -> Toggle
+    if (b6 === 1 && b8 === 0 && (now - lastBtn1Time > 300)) {
+      lastBtn1Time = now;
+      if (isOn) {
+        isOn = false;
+        print("🔘 Бутон 1 -> ИЗКЛ");
+        sendCommandToAll("RGBW.Set?id=0&on=false");
+      } else {
+        isOn = true;
+        print("🔘 Бутон 1 -> ВКЛ");
+        sendCommandToAll("RGBW.Set?id=0&on=true&brightness=" + currentBrightness);
+      }
+      return;
+    }
+
+    // БУТОН 2: b6=0, b8=1
+    if (b6 === 0 && b8 === 1 && (now - lastBtn2Time > 500)) {
+      lastBtn2Time = now;
+      currentColorIndex = (currentColorIndex + 1) % COLORS.length;
+      let c = COLORS[currentColorIndex];
+      print("🎨 Бутон 2 -> цвят #" + currentColorIndex);
+      sendCommandToAll("RGBW.Set?id=0&on=true&rgb=[" + c[0] + "," + c[1] + "," + c[2] + "]&white=" + c[3]);
+      return;
+    }
+  }
+
+  // LEN=10: Скрол
+  // b5=0x3c (фиксирано), b6=посока (1=нагоре, 2=надолу), b7=стъпка от колелцето
+  if (data.length === 10 && data.charCodeAt(5) === 0x3c) {
+    let b6 = data.charCodeAt(6);
+    let b7 = data.charCodeAt(7);
+
+    if (b7 !== 0 && (now - lastScrollTime > 120)) {
+      lastScrollTime = now;
+
+      let direction = 1;
+      if (b6 === 2) {
+        direction = -1;
+      }
+
+      let newBright = currentBrightness + (direction * b7 * 2);
+      if (newBright > 100) newBright = 100;
+      if (newBright < 1) newBright = 1;
+      currentBrightness = newBright;
+
+      if (direction > 0) {
+        print("🔄 Скрол нагоре ->", newBright, "% (b7=" + b7 + ")");
+      } else {
+        print("🔄 Скрол надолу ->", newBright, "% (b7=" + b7 + ")");
+      }
+
+      sendCommandToAll("RGBW.Set?id=0&on=true&brightness=" + newBright);
+      return;
+    }
+  }
+}
+
+// СТАРТИРАНЕ
+BLE.Scanner.Stop();
+print("🔄 Стартиране...");
+
+Timer.set(2000, false, function() {
+  BLE.Scanner.Start({ duration_ms: BLE.Scanner.INFINITE_SCAN, active: true });
+  BLE.Scanner.Subscribe(bleEventHandler);
+  print("🚀 Онлайн! Бутон1=Toggle | Скрол=Димер | Бутон2=Цвят");
+});
